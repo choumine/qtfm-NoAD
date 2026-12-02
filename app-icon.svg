@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E2330"/>
+      <stop offset="100%" stop-color="#11141C"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+  <rect x="48" y="48" width="928" height="928" rx="220" fill="url(#bg)" stroke="#2D3548" stroke-width="18"/>
+  <!-- Outer sound rings -->
+  <circle cx="512" cy="512" r="320" fill="none" stroke="#FB923C" stroke-opacity="0.16" stroke-width="24"/>
+  <circle cx="512" cy="512" r="240" fill="none" stroke="#FB923C" stroke-opacity="0.32" stroke-width="24"/>
+  <!-- Core disc -->
+  <circle cx="512" cy="512" r="168" fill="url(#accent)"/>
+  <!-- Play triangle -->
+  <path d="M466 420 L612 512 L466 604 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="16" stroke-linejoin="round"/>
+</svg>

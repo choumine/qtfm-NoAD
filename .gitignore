@@ -1,0 +1,23 @@
+node_modules
+dist
+dist-ssr
+*.local
+src-tauri/target
+src-tauri/gen/schemas
+.cargo-home
+.DS_Store
+
+# Android signing secrets & generated build outputs
+*.keystore
+*.jks
+keystore.properties
+key.properties
+src-tauri/gen/android/.gradle
+src-tauri/gen/android/.kotlin
+src-tauri/gen/android/.tauri
+src-tauri/gen/android/build
+src-tauri/gen/android/buildSrc/.gradle
+src-tauri/gen/android/buildSrc/build
+src-tauri/gen/android/app/build
+src-tauri/gen/android/app/src/main/assets
+src-tauri/gen/android/app/src/main/jniLibs
