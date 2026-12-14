@@ -1,6 +1,6 @@
 [package]
 name = "qtfm-noad"
-version = "0.1.0"
+version = "0.1.1"
 description = "Clean desktop audio player for Qingting FM (qtfm.cn) channels"
 authors = ["QTFM NoAD"]
 edition = "2021"

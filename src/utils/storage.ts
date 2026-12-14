@@ -1,8 +1,9 @@
-import type { PlayMode, RecentChannel, SortOrder } from "../types";
+import type { PlayMode, ProgramItem, RecentChannel, SortOrder } from "../types";
 
 const RECENT_KEY = "qtfm_noad_recent_channels_v1";
 const PREFS_KEY = "qtfm_noad_player_prefs_v2";
 const PROGRESS_KEY = "qtfm_noad_episode_progress_v1";
+const LAST_PLAYED_KEY = "qtfm_noad_last_played_v1";
 
 export interface PlayerPrefs {
   volume: number;
@@ -149,4 +150,51 @@ export function saveEpisodeProgress(
     // Ignore quota errors
   }
   return map;
+}
+
+export interface LastPlayedState {
+  program: ProgramItem;
+  channelTitle: string;
+  position: number;
+  updatedAt: number;
+}
+
+export function loadLastPlayed(): LastPlayedState | null {
+  try {
+    const raw = localStorage.getItem(LAST_PLAYED_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LastPlayedState>;
+    if (!parsed?.program?.id || !parsed?.program?.channelId) return null;
+    return {
+      program: parsed.program,
+      channelTitle:
+        typeof parsed.channelTitle === "string" ? parsed.channelTitle : "",
+      position:
+        typeof parsed.position === "number" && Number.isFinite(parsed.position)
+          ? Math.max(0, parsed.position)
+          : 0,
+      updatedAt:
+        typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveLastPlayed(
+  program: ProgramItem,
+  channelTitle: string,
+  position: number
+): void {
+  try {
+    const payload: LastPlayedState = {
+      program,
+      channelTitle,
+      position: Math.max(0, Math.floor(position)),
+      updatedAt: Date.now(),
+    };
+    localStorage.setItem(LAST_PLAYED_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore quota errors
+  }
 }

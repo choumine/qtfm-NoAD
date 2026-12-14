@@ -21,6 +21,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
@@ -53,6 +54,15 @@ class MediaPlaybackService : Service() {
     companion object {
         const val CHANNEL_ID = "qtfm_media_playback"
         const val NOTIFICATION_ID = 418553
+
+        private const val PREFS_NAME = "qtfm_native_playback_state_v1"
+        private const val KEY_TRACK_JSON = "last_track_json"
+        private const val KEY_POSITION_MS = "last_position_ms"
+        private const val KEY_DURATION_MS = "last_duration_ms"
+
+        // Re-resolve a fresh CDN stream URL if paused longer than 4 minutes to avoid stale sockets/tokens
+        private const val STALE_PAUSE_THRESHOLD_MS = 4L * 60L * 1000L
+        private const val INITIAL_SEEK_FALLBACK_TIMEOUT_MS = 3500L
 
         const val ACTION_PLAY_TRACK = "cn.qtfm.noad.player.ACTION_PLAY_TRACK"
         const val ACTION_PLAY = "cn.qtfm.noad.player.ACTION_PLAY"
@@ -96,7 +106,8 @@ class MediaPlaybackService : Service() {
         private var sharedPlayMode: String = "sequence"
 
         @Volatile
-        private var sharedStateJson: String = """{"hasTrack":false,"isPlaying":false,"isBuffering":false,"isResolving":false,"currentTime":0,"duration":0,"bufferedTime":0,"error":null}"""
+        private var sharedStateJson: String =
+            """{"serviceRunning":false,"hasTrack":false,"isPlaying":false,"isBuffering":false,"isResolving":false,"currentTime":0,"duration":0,"bufferedTime":0,"error":null}"""
 
         @Volatile
         private var serviceInstance: MediaPlaybackService? = null
@@ -219,6 +230,13 @@ class MediaPlaybackService : Service() {
     private var resumeOnFocusGain: Boolean = false
     private var noisyReceiverRegistered: Boolean = false
 
+    private var awaitingInitialSeek: Boolean = false
+    private var pendingSeekFallback: Runnable? = null
+    private var pausedAtElapsedMs: Long = 0L
+    private var startedPlayingAtElapsedMs: Long = 0L
+    private var autoRecoverCount: Int = 0
+    private var lastPersistedPositionMs: Long = 0L
+
     private var currentTrack: MediaTrack? = null
     private var currentPositionMs: Long = 0L
     private var currentDurationMs: Long = 0L
@@ -240,17 +258,32 @@ class MediaPlaybackService : Service() {
     private val progressTicker = object : Runnable {
         override fun run() {
             val mp = mediaPlayer
-            if (isPrepared && mp != null) {
+            if (isPrepared && isPlaying && !awaitingInitialSeek && mp != null) {
                 try {
-                    currentPositionMs = mp.currentPosition.toLong().coerceAtLeast(0L)
+                    val pos = mp.currentPosition.toLong()
+                    // Guard against transient 0 reported right after seek/start when we are well into the track
+                    if (pos > 0L || currentPositionMs < 2000L) {
+                        currentPositionMs = pos.coerceAtLeast(0L)
+                    }
                     val d = mp.duration.toLong()
                     if (d > 0L) currentDurationMs = d
+
+                    // Reset auto-recover budget after 10 seconds of smooth playback
+                    if (autoRecoverCount > 0 && startedPlayingAtElapsedMs > 0L &&
+                        SystemClock.elapsedRealtime() - startedPlayingAtElapsedMs >= 10_000L
+                    ) {
+                        autoRecoverCount = 0
+                    }
+
+                    if (kotlin.math.abs(currentPositionMs - lastPersistedPositionMs) >= 3000L) {
+                        persistPlaybackState()
+                    }
                 } catch (_: Exception) {
                     // Ignore transient MediaPlayer state errors
                 }
             }
             pushStateToWebView()
-            if (isPlaying || isBuffering || isResolving) {
+            if (isPlaying || isBuffering || isResolving || awaitingInitialSeek) {
                 mainHandler.postDelayed(this, 500L)
             }
         }
@@ -299,6 +332,7 @@ class MediaPlaybackService : Service() {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
+        restorePersistedState()
         createNotificationChannel()
         initMediaSession()
     }
@@ -322,7 +356,7 @@ class MediaPlaybackService : Service() {
                         inferProxyBase(track.coverUrl)
                         // Promote immediately to foreground to satisfy Android 12+ 5-second rule
                         ensureForegroundNotification()
-                        playTrackInternal(track, resumeMs)
+                        playTrackInternal(track, resumeMs, resetRecoverCount = true)
                     }
                 }
             }
@@ -371,6 +405,8 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        persistPlaybackState()
+        cancelPendingSeekFallback()
         mainHandler.removeCallbacks(progressTicker)
         unregisterNoisyReceiver()
         abandonAudioFocus()
@@ -381,7 +417,51 @@ class MediaPlaybackService : Service() {
         if (serviceInstance === this) {
             serviceInstance = null
         }
+        sharedStateJson = buildStateJson(completed = false, serviceRunning = false)
         super.onDestroy()
+    }
+
+    private fun persistPlaybackState(overridePositionMs: Long? = null) {
+        val track = currentTrack ?: return
+        val posMs = (overridePositionMs ?: currentPositionMs).coerceAtLeast(0L)
+        val durMs = currentDurationMs.coerceAtLeast(0L)
+        lastPersistedPositionMs = posMs
+
+        try {
+            val trackObj = JSONObject().apply {
+                put("id", track.id)
+                put("channelId", track.channelId)
+                put("title", track.title)
+                put("channelTitle", track.channelTitle)
+                put("cover", track.coverUrl)
+                put("duration", track.durationSec)
+                // Intentionally omit streamUrl so future restores always resolve a fresh CDN URL
+            }
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_TRACK_JSON, trackObj.toString())
+                .putLong(KEY_POSITION_MS, posMs)
+                .putLong(KEY_DURATION_MS, durMs)
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun restorePersistedState() {
+        try {
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val rawTrack = prefs.getString(KEY_TRACK_JSON, null) ?: return
+            val track = parseTrackJson(rawTrack) ?: return
+            val posMs = prefs.getLong(KEY_POSITION_MS, 0L).coerceAtLeast(0L)
+            val durMs = prefs.getLong(KEY_DURATION_MS, (track.durationSec * 1000.0).toLong()).coerceAtLeast(0L)
+            if (currentTrack == null) {
+                currentTrack = track.copy(streamUrl = "")
+                currentPositionMs = posMs
+                currentDurationMs = durMs
+                lastPersistedPositionMs = posMs
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun createNotificationChannel() {
@@ -460,9 +540,19 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private fun playTrackInternal(track: MediaTrack, resumeMs: Long) {
+    private fun playTrackInternal(
+        track: MediaTrack,
+        resumeMs: Long,
+        resetRecoverCount: Boolean = true
+    ) {
         val gen = playbackGen.incrementAndGet()
+        if (resetRecoverCount) {
+            autoRecoverCount = 0
+        }
+        cancelPendingSeekFallback()
+        awaitingInitialSeek = false
         releaseMediaPlayer()
+
         currentTrack = track
         pendingResumeMs = resumeMs.coerceAtLeast(0L)
         currentPositionMs = pendingResumeMs
@@ -471,6 +561,8 @@ class MediaPlaybackService : Service() {
         lastError = null
         isPrepared = false
         isPlaying = false
+        pausedAtElapsedMs = 0L
+        persistPlaybackState()
 
         loadCoverAsync(track.coverUrl)
 
@@ -551,6 +643,53 @@ class MediaPlaybackService : Service() {
         }
     }
 
+    private fun cancelPendingSeekFallback() {
+        pendingSeekFallback?.let { mainHandler.removeCallbacks(it) }
+        pendingSeekFallback = null
+    }
+
+    private fun seekMediaPlayer(player: MediaPlayer, targetMs: Long) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            player.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST_SYNC)
+        } else {
+            player.seekTo(targetMs.toInt())
+        }
+    }
+
+    private fun startPreparedPlayer(gen: Int, player: MediaPlayer) {
+        if (playbackGen.get() != gen || mediaPlayer !== player || !isPrepared) return
+        cancelPendingSeekFallback()
+        awaitingInitialSeek = false
+        isBuffering = false
+
+        if (requestAudioFocus()) {
+            try {
+                applyVolume(duck = false)
+                player.start()
+                applyPlaybackSpeedSafely(player)
+                isPlaying = true
+                lastError = null
+                pausedAtElapsedMs = 0L
+                startedPlayingAtElapsedMs = SystemClock.elapsedRealtime()
+                mediaSession.isActive = true
+                registerNoisyReceiver()
+                ensureForegroundNotification()
+                updateMediaSessionMetadata()
+                updateMediaSessionState()
+                updateNotification()
+                startProgressTicker()
+                pushStateToWebView()
+            } catch (e: Exception) {
+                onPlaybackError(gen, "启动音频播放失败: ${e.message ?: "未知错误"}")
+            }
+        } else {
+            isPlaying = false
+            updateMediaSessionState()
+            updateNotification()
+            pushStateToWebView()
+        }
+    }
+
     private fun prepareAndStartPlayer(gen: Int, streamUrl: String) {
         releaseMediaPlayer()
 
@@ -567,45 +706,66 @@ class MediaPlaybackService : Service() {
             )
             mp.setDataSource(streamUrl)
 
+            mp.setOnSeekCompleteListener { player ->
+                if (playbackGen.get() != gen || mediaPlayer !== player) return@setOnSeekCompleteListener
+                if (awaitingInitialSeek) {
+                    val actualPos = try {
+                        player.currentPosition.toLong()
+                    } catch (_: Exception) {
+                        currentPositionMs
+                    }
+                    if (actualPos > 0L) {
+                        currentPositionMs = actualPos
+                    }
+                    startPreparedPlayer(gen, player)
+                } else {
+                    updateMediaSessionState()
+                    pushStateToWebView()
+                }
+            }
+
             mp.setOnPreparedListener { player ->
                 if (playbackGen.get() != gen) {
                     player.release()
                     return@setOnPreparedListener
                 }
                 isPrepared = true
-                isBuffering = false
                 val dur = player.duration.toLong()
                 if (dur > 0L) {
                     currentDurationMs = dur
                 }
 
-                if (pendingResumeMs > 0L && (currentDurationMs <= 0L || pendingResumeMs < currentDurationMs - 5000L)) {
-                    try {
-                        player.seekTo(pendingResumeMs.toInt())
-                        currentPositionMs = pendingResumeMs
-                    } catch (_: Exception) {
-                    }
-                }
+                val resumeTarget = pendingResumeMs
                 pendingResumeMs = 0L
 
-                if (requestAudioFocus()) {
-                    applyVolume(duck = false)
-                    player.start()
-                    applyPlaybackSpeedSafely(player)
-                    isPlaying = true
-                    mediaSession.isActive = true
-                    registerNoisyReceiver()
-                    ensureForegroundNotification()
+                val shouldSeek = resumeTarget > 1000L &&
+                    (currentDurationMs <= 0L || resumeTarget < currentDurationMs - 5000L)
+
+                if (shouldSeek) {
+                    // Wait for async HTTP Range seek to finish before calling start(),
+                    // otherwise Android NuPlayer frequently drops the seek and plays from 0:00.
+                    awaitingInitialSeek = true
+                    isBuffering = true
+                    currentPositionMs = resumeTarget
                     updateMediaSessionMetadata()
                     updateMediaSessionState()
-                    updateNotification()
-                    startProgressTicker()
                     pushStateToWebView()
+
+                    val fallback = Runnable {
+                        if (playbackGen.get() == gen && awaitingInitialSeek && mediaPlayer === player) {
+                            startPreparedPlayer(gen, player)
+                        }
+                    }
+                    pendingSeekFallback = fallback
+                    mainHandler.postDelayed(fallback, INITIAL_SEEK_FALLBACK_TIMEOUT_MS)
+
+                    try {
+                        seekMediaPlayer(player, resumeTarget)
+                    } catch (_: Exception) {
+                        startPreparedPlayer(gen, player)
+                    }
                 } else {
-                    isPlaying = false
-                    updateMediaSessionState()
-                    updateNotification()
-                    pushStateToWebView()
+                    startPreparedPlayer(gen, player)
                 }
             }
 
@@ -634,11 +794,23 @@ class MediaPlaybackService : Service() {
 
             mp.setOnCompletionListener {
                 if (playbackGen.get() != gen) return@setOnCompletionListener
-                handleTrackCompleted()
+                handleTrackCompleted(gen)
             }
 
             mp.setOnErrorListener { _, what, extra ->
                 if (playbackGen.get() != gen) return@setOnErrorListener true
+                // If an existing stream fails mid-playback (e.g. expired CDN URL or Wi-Fi/5G switch),
+                // auto-recover once from exact currentPositionMs with a freshly resolved URL.
+                val track = currentTrack
+                if (track != null && currentPositionMs > 3000L && autoRecoverCount < 1) {
+                    autoRecoverCount++
+                    playTrackInternal(
+                        track.copy(streamUrl = ""),
+                        currentPositionMs,
+                        resetRecoverCount = false
+                    )
+                    return@setOnErrorListener true
+                }
                 onPlaybackError(gen, "音频播放失败 (code=$what/$extra)，请重试")
                 true
             }
@@ -653,35 +825,97 @@ class MediaPlaybackService : Service() {
     private fun resumePlayback() {
         val mp = mediaPlayer
         val track = currentTrack
-        if (mp != null && isPrepared) {
+
+        // If already resolving/preparing or waiting for initial seek, do not restart!
+        if (isResolving || awaitingInitialSeek) {
+            return
+        }
+
+        val pausedTooLong = pausedAtElapsedMs > 0L &&
+            (SystemClock.elapsedRealtime() - pausedAtElapsedMs >= STALE_PAUSE_THRESHOLD_MS)
+
+        if (mp != null && isPrepared && !pausedTooLong) {
             if (!isPlaying) {
                 if (!requestAudioFocus()) return
-                applyVolume(duck = false)
-                mp.start()
-                applyPlaybackSpeedSafely(mp)
-                isPlaying = true
-                lastError = null
-                mediaSession.isActive = true
-                registerNoisyReceiver()
-                ensureForegroundNotification()
-                updateMediaSessionState()
-                updateNotification()
-                startProgressTicker()
-                pushStateToWebView()
+                try {
+                    val savedPos = currentPositionMs
+                    val mpPos = try {
+                        mp.currentPosition.toLong()
+                    } catch (_: Exception) {
+                        -1L
+                    }
+                    // Guard: if MediaPlayer inexplicably reset to 0 while we know savedPos > 5s, seek back first!
+                    if (savedPos > 5000L && mpPos in 0L..1000L) {
+                        val gen = playbackGen.get()
+                        awaitingInitialSeek = true
+                        isBuffering = true
+                        val fallback = Runnable {
+                            if (playbackGen.get() == gen && awaitingInitialSeek && mediaPlayer === mp) {
+                                startPreparedPlayer(gen, mp)
+                            }
+                        }
+                        pendingSeekFallback = fallback
+                        mainHandler.postDelayed(fallback, INITIAL_SEEK_FALLBACK_TIMEOUT_MS)
+                        seekMediaPlayer(mp, savedPos)
+                        return
+                    }
+
+                    applyVolume(duck = false)
+                    mp.start()
+                    applyPlaybackSpeedSafely(mp)
+                    isPlaying = true
+                    lastError = null
+                    pausedAtElapsedMs = 0L
+                    startedPlayingAtElapsedMs = SystemClock.elapsedRealtime()
+                    mediaSession.isActive = true
+                    registerNoisyReceiver()
+                    ensureForegroundNotification()
+                    updateMediaSessionState()
+                    updateNotification()
+                    startProgressTicker()
+                    pushStateToWebView()
+                    return
+                } catch (_: Exception) {
+                    // Fall through to fresh re-resolve at exact currentPositionMs
+                }
+            } else {
+                return
             }
-        } else if (track != null) {
-            playTrackInternal(track, currentPositionMs)
+        }
+
+        // Re-resolve a fresh URL and resume from exact saved currentPositionMs
+        if (track != null) {
+            playTrackInternal(
+                track.copy(streamUrl = ""),
+                currentPositionMs,
+                resetRecoverCount = true
+            )
+            return
+        }
+
+        // Try restoring last played track & position from SharedPreferences before falling back to queue[0]
+        restorePersistedState()
+        val restored = currentTrack
+        if (restored != null) {
+            playTrackInternal(
+                restored.copy(streamUrl = ""),
+                currentPositionMs,
+                resetRecoverCount = true
+            )
         } else if (sharedQueue.isNotEmpty()) {
-            playTrackInternal(sharedQueue[0], 0L)
+            playTrackInternal(sharedQueue[0].copy(streamUrl = ""), 0L, resetRecoverCount = true)
         }
     }
 
     private fun pausePlayback() {
         val mp = mediaPlayer
-        if (mp != null && isPrepared) {
+        if (mp != null && isPrepared && !awaitingInitialSeek) {
             try {
                 if (mp.isPlaying) {
-                    currentPositionMs = mp.currentPosition.toLong().coerceAtLeast(0L)
+                    val pos = mp.currentPosition.toLong()
+                    if (pos > 0L || currentPositionMs < 2000L) {
+                        currentPositionMs = pos.coerceAtLeast(0L)
+                    }
                     mp.pause()
                 }
             } catch (_: Exception) {
@@ -689,6 +923,8 @@ class MediaPlaybackService : Service() {
         }
         isPlaying = false
         isBuffering = false
+        pausedAtElapsedMs = SystemClock.elapsedRealtime()
+        persistPlaybackState()
         unregisterNoisyReceiver()
         mainHandler.removeCallbacks(progressTicker)
         updateMediaSessionState()
@@ -709,10 +945,14 @@ class MediaPlaybackService : Service() {
             targetMs.coerceAtLeast(0L)
         }
         currentPositionMs = clamped
+        if (!isPrepared) {
+            pendingResumeMs = clamped
+        }
+        persistPlaybackState()
         val mp = mediaPlayer
         if (mp != null && isPrepared) {
             try {
-                mp.seekTo(clamped.toInt())
+                seekMediaPlayer(mp, clamped)
             } catch (_: Exception) {
             }
         }
@@ -734,8 +974,10 @@ class MediaPlaybackService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             try {
                 val params = mp.playbackParams
-                params.speed = playbackSpeed
-                mp.playbackParams = params
+                if (params.speed != playbackSpeed) {
+                    params.speed = playbackSpeed
+                    mp.playbackParams = params
+                }
             } catch (_: Exception) {
                 // Some devices reject speed tweaks on certain codecs
             }
@@ -755,10 +997,29 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private fun handleTrackCompleted() {
+    private fun handleTrackCompleted(gen: Int) {
+        // Detect premature HTTP socket EOF (stream dropped mid-podcast) and auto-recover from currentPositionMs
+        val track = currentTrack
+        if (track != null &&
+            currentDurationMs > 30_000L &&
+            currentPositionMs > 5_000L &&
+            currentPositionMs < currentDurationMs - 15_000L &&
+            autoRecoverCount < 1
+        ) {
+            autoRecoverCount++
+            playTrackInternal(
+                track.copy(streamUrl = ""),
+                currentPositionMs,
+                resetRecoverCount = false
+            )
+            return
+        }
+
+        if (playbackGen.get() != gen) return
         isPlaying = false
         isBuffering = false
         currentPositionMs = currentDurationMs
+        persistPlaybackState(overridePositionMs = 0L)
         pushStateToWebView(completed = true)
 
         if (playMode == "loop-one") {
@@ -770,6 +1031,7 @@ class MediaPlaybackService : Service() {
                     mp.start()
                     applyPlaybackSpeedSafely(mp)
                     isPlaying = true
+                    startedPlayingAtElapsedMs = SystemClock.elapsedRealtime()
                     updateMediaSessionState()
                     updateNotification()
                     startProgressTicker()
@@ -783,7 +1045,7 @@ class MediaPlaybackService : Service() {
         val next = findAdjacentTrack(+1)
         if (next != null) {
             ensureForegroundNotification()
-            playTrackInternal(next, 0L)
+            playTrackInternal(next.copy(streamUrl = ""), 0L, resetRecoverCount = true)
         } else {
             unregisterNoisyReceiver()
             mainHandler.removeCallbacks(progressTicker)
@@ -799,7 +1061,7 @@ class MediaPlaybackService : Service() {
 
     private fun skipByDelta(delta: Int) {
         val target = findAdjacentTrack(delta) ?: return
-        playTrackInternal(target, 0L)
+        playTrackInternal(target.copy(streamUrl = ""), 0L, resetRecoverCount = true)
     }
 
     private fun currentQueueIndex(): Int {
@@ -833,10 +1095,13 @@ class MediaPlaybackService : Service() {
 
     private fun onPlaybackError(gen: Int, message: String) {
         if (playbackGen.get() != gen) return
+        cancelPendingSeekFallback()
+        awaitingInitialSeek = false
         isPlaying = false
         isBuffering = false
         isResolving = false
         lastError = message
+        persistPlaybackState()
         unregisterNoisyReceiver()
         mainHandler.removeCallbacks(progressTicker)
         updateMediaSessionState()
@@ -850,6 +1115,18 @@ class MediaPlaybackService : Service() {
 
     private fun stopPlaybackAndService() {
         playbackGen.incrementAndGet()
+        cancelPendingSeekFallback()
+        awaitingInitialSeek = false
+        // Snapshot exact playback position before releasing MediaPlayer
+        val mp = mediaPlayer
+        if (mp != null && isPrepared) {
+            try {
+                val pos = mp.currentPosition.toLong()
+                if (pos > 0L) currentPositionMs = pos
+            } catch (_: Exception) {
+            }
+        }
+        persistPlaybackState()
         isPlaying = false
         isBuffering = false
         isResolving = false
@@ -859,7 +1136,7 @@ class MediaPlaybackService : Service() {
         releaseMediaPlayer()
         mediaSession.isActive = false
         updateMediaSessionState()
-        pushStateToWebView()
+        pushStateToWebView(completed = false, serviceRunning = false)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         isForeground = false
         notificationManager.cancel(NOTIFICATION_ID)
@@ -999,7 +1276,7 @@ class MediaPlaybackService : Service() {
 
         val stateCode = when {
             lastError != null -> PlaybackStateCompat.STATE_ERROR
-            isResolving || isBuffering -> PlaybackStateCompat.STATE_BUFFERING
+            isResolving || isBuffering || awaitingInitialSeek -> PlaybackStateCompat.STATE_BUFFERING
             isPlaying -> PlaybackStateCompat.STATE_PLAYING
             currentTrack != null -> PlaybackStateCompat.STATE_PAUSED
             else -> PlaybackStateCompat.STATE_STOPPED
@@ -1035,7 +1312,7 @@ class MediaPlaybackService : Service() {
         val subtitle = when {
             lastError != null -> lastError!!
             isResolving -> "正在解析音频地址..."
-            isBuffering -> "音频缓冲中..."
+            isBuffering || awaitingInitialSeek -> "音频缓冲中..."
             else -> track?.channelTitle ?: "蜻蜓FM 音频播放器"
         }
 
@@ -1070,7 +1347,7 @@ class MediaPlaybackService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
-            .setOngoing(isPlaying || isBuffering || isResolving)
+            .setOngoing(isPlaying || isBuffering || isResolving || awaitingInitialSeek)
             .addAction(
                 NotificationCompat.Action(
                     R.drawable.ic_media_prev,
@@ -1124,7 +1401,7 @@ class MediaPlaybackService : Service() {
         val notification = buildNotification()
         if (isForeground) {
             notificationManager.notify(NOTIFICATION_ID, notification)
-        } else if (isPlaying || isBuffering || isResolving) {
+        } else if (isPlaying || isBuffering || isResolving || awaitingInitialSeek) {
             ensureForegroundNotification()
         } else {
             notificationManager.notify(NOTIFICATION_ID, notification)
@@ -1136,7 +1413,10 @@ class MediaPlaybackService : Service() {
         mainHandler.postDelayed(progressTicker, 500L)
     }
 
-    private fun buildStateJson(completed: Boolean = false): String {
+    private fun buildStateJson(
+        completed: Boolean = false,
+        serviceRunning: Boolean = true
+    ): String {
         val track = currentTrack
         val bufferedSec = if (currentDurationMs > 0L) {
             (currentDurationMs / 1000.0) * (bufferedPercent / 100.0)
@@ -1144,6 +1424,7 @@ class MediaPlaybackService : Service() {
             0.0
         }
         val obj = JSONObject().apply {
+            put("serviceRunning", serviceRunning)
             put("hasTrack", track != null)
             put("programId", track?.id ?: JSONObject.NULL)
             put("channelId", track?.channelId ?: JSONObject.NULL)
@@ -1151,7 +1432,7 @@ class MediaPlaybackService : Service() {
             put("channelTitle", track?.channelTitle ?: JSONObject.NULL)
             put("cover", track?.coverUrl ?: JSONObject.NULL)
             put("isPlaying", isPlaying)
-            put("isBuffering", isBuffering)
+            put("isBuffering", isBuffering || awaitingInitialSeek)
             put("isResolving", isResolving)
             put("currentTime", currentPositionMs / 1000.0)
             put("duration", currentDurationMs / 1000.0)
@@ -1163,8 +1444,11 @@ class MediaPlaybackService : Service() {
         return obj.toString()
     }
 
-    fun pushStateToWebView(completed: Boolean = false) {
-        val json = buildStateJson(completed)
+    fun pushStateToWebView(
+        completed: Boolean = false,
+        serviceRunning: Boolean = true
+    ) {
+        val json = buildStateJson(completed, serviceRunning)
         sharedStateJson = json
         val wv = webViewRef?.get() ?: return
         val js = "window.__qtfmNativeState && window.__qtfmNativeState($json);"

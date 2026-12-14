@@ -24,11 +24,13 @@ import type {
 } from "./types";
 import { DEFAULT_CHANNEL_URL, extractErrorMessage } from "./utils/format";
 import {
+  loadLastPlayed,
   loadPrefs,
   loadProgressMap,
   loadRecentChannels,
   removeRecentChannel,
   saveEpisodeProgress,
+  saveLastPlayed,
   savePrefs,
   saveRecentChannel,
   type ProgressEntry,
@@ -73,6 +75,8 @@ export function App() {
   const programsRef = useRef<ProgramItem[]>([]);
   const channelRef = useRef<ChannelInfo | null>(null);
   const currentProgramRef = useRef<ProgramItem | null>(null);
+  const currentTimeRef = useRef<number>(0);
+  const durationRef = useRef<number>(0);
 
   const [currentProgram, setCurrentProgram] = useState<ProgramItem | null>(null);
   const [resolvingProgramId, setResolvingProgramId] = useState<string | null>(
@@ -95,6 +99,34 @@ export function App() {
   programsRef.current = programs;
   channelRef.current = channel;
   currentProgramRef.current = currentProgram;
+  currentTimeRef.current = currentTime;
+  durationRef.current = duration;
+
+  const computeResumeSeconds = useCallback((program: ProgramItem): number => {
+    const saved = loadProgressMap()[`${program.channelId}:${program.id}`];
+    const isSameCurrent =
+      currentProgramRef.current?.id === program.id &&
+      currentProgramRef.current?.channelId === program.channelId;
+
+    const maxKnownDur =
+      saved?.duration && saved.duration > 0
+        ? saved.duration
+        : program.duration > 0
+          ? program.duration
+          : isSameCurrent && durationRef.current > 0
+            ? durationRef.current
+            : Infinity;
+
+    let candidate = saved?.position ?? 0;
+    if (isSameCurrent && currentTimeRef.current > candidate) {
+      candidate = currentTimeRef.current;
+    }
+
+    if (candidate >= 3 && candidate < maxKnownDur - 8) {
+      return Math.floor(candidate);
+    }
+    return 0;
+  }, []);
 
   // Apply native Android playback state snapshot to React UI
   const applyNativeState = useCallback((state: NativeMediaState) => {
@@ -104,13 +136,17 @@ export function App() {
     setIsBuffering(Boolean(state.isBuffering));
     setAudioError(state.error ?? null);
 
-    if (typeof state.currentTime === "number" && Number.isFinite(state.currentTime)) {
-      setCurrentTime(state.currentTime);
-    }
-    if (typeof state.duration === "number" && Number.isFinite(state.duration) && state.duration > 0) {
+    if (
+      typeof state.duration === "number" &&
+      Number.isFinite(state.duration) &&
+      state.duration > 0
+    ) {
       setDuration(state.duration);
     }
-    if (typeof state.bufferedTime === "number" && Number.isFinite(state.bufferedTime)) {
+    if (
+      typeof state.bufferedTime === "number" &&
+      Number.isFinite(state.bufferedTime)
+    ) {
       setBufferedTime(state.bufferedTime);
     }
 
@@ -118,40 +154,83 @@ export function App() {
       setResolvingProgramId(state.isResolving ? state.programId : null);
 
       const cur = currentProgramRef.current;
-      if (!cur || cur.id !== state.programId || cur.channelId !== (state.channelId ?? cur.channelId)) {
-        const matched = programsRef.current.find(
-          (p) => p.id === state.programId && (!state.channelId || p.channelId === state.channelId)
-        );
-        if (matched) {
-          setCurrentProgram(matched);
-        } else {
-          setCurrentProgram({
-            id: state.programId,
-            channelId: state.channelId ?? channelRef.current?.id ?? "",
-            title: state.title ?? "未命名节目",
-            duration: state.duration > 0 ? state.duration : 0,
-            updateTime: "",
-            cover: state.cover ?? channelRef.current?.cover ?? "",
-            isFree: true,
-          });
+      const isTrackSwitch =
+        !cur ||
+        cur.id !== state.programId ||
+        cur.channelId !== (state.channelId ?? cur.channelId);
+
+      // Avoid clobbering UI resume time with transient 0 while resolving/buffering the same track
+      if (
+        typeof state.currentTime === "number" &&
+        Number.isFinite(state.currentTime)
+      ) {
+        const isTransientZero =
+          !isTrackSwitch &&
+          (state.isResolving || state.isBuffering) &&
+          state.currentTime < 1 &&
+          currentTimeRef.current >= 3;
+        if (!isTransientZero) {
+          setCurrentTime(state.currentTime);
         }
+      }
+
+      let activeProg = cur;
+      if (isTrackSwitch) {
+        const matched = programsRef.current.find(
+          (p) =>
+            p.id === state.programId &&
+            (!state.channelId || p.channelId === state.channelId)
+        );
+        activeProg = matched ?? {
+          id: state.programId,
+          channelId: state.channelId ?? channelRef.current?.id ?? "",
+          title: state.title ?? "未命名节目",
+          duration: state.duration > 0 ? state.duration : 0,
+          updateTime: "",
+          cover: state.cover ?? channelRef.current?.cover ?? "",
+          isFree: true,
+        };
+        setCurrentProgram(activeProg);
         lastSavedSecRef.current = 0;
       }
 
-      const cid = state.channelId ?? currentProgramRef.current?.channelId ?? "";
+      const cid = state.channelId ?? activeProg?.channelId ?? "";
       if (cid) {
+        const totalDur =
+          state.duration > 0 ? state.duration : activeProg?.duration ?? 0;
+
         if (state.completed) {
-          const totalDur = state.duration > 0 ? state.duration : currentProgramRef.current?.duration ?? 0;
-          setProgressMap(saveEpisodeProgress(cid, state.programId, totalDur, totalDur));
+          setProgressMap(
+            saveEpisodeProgress(cid, state.programId, totalDur, totalDur)
+          );
+          if (activeProg) {
+            saveLastPlayed(
+              activeProg,
+              state.channelTitle ?? channelRef.current?.title ?? "",
+              0
+            );
+          }
         } else if (
-          !state.isPlaying ||
-          Math.abs(state.currentTime - lastSavedSecRef.current) >= 4
+          state.currentTime >= 3 &&
+          (!state.isPlaying ||
+            Math.abs(state.currentTime - lastSavedSecRef.current) >= 4)
         ) {
           lastSavedSecRef.current = state.currentTime;
-          const totalDur = state.duration > 0 ? state.duration : currentProgramRef.current?.duration ?? 0;
           setProgressMap(
-            saveEpisodeProgress(cid, state.programId, state.currentTime, totalDur)
+            saveEpisodeProgress(
+              cid,
+              state.programId,
+              state.currentTime,
+              totalDur
+            )
           );
+          if (activeProg) {
+            saveLastPlayed(
+              activeProg,
+              state.channelTitle ?? channelRef.current?.title ?? "",
+              state.currentTime
+            );
+          }
         }
       }
     } else {
@@ -161,7 +240,16 @@ export function App() {
 
   // Wire Android native MediaPlaybackService bridge on mount
   useEffect(() => {
-    if (!useNativeAndroid) return;
+    if (!useNativeAndroid) {
+      // Restore last played track on desktop cold start so user can resume with 1 click
+      const last = loadLastPlayed();
+      if (last && last.position >= 3) {
+        setCurrentProgram(last.program);
+        setCurrentTime(last.position);
+        setDuration(last.program.duration > 0 ? last.program.duration : 0);
+      }
+      return;
+    }
 
     window.__qtfmNativeState = applyNativeState;
 
@@ -174,16 +262,23 @@ export function App() {
       })
       .catch(() => {});
 
-    // Hydrate state if audio is already playing in background service
+    // Hydrate state if audio is already active in background service; otherwise restore last played track
     const initial = nativeMedia.getState();
-    if (initial && initial.hasTrack) {
+    if (initial && initial.hasTrack && initial.programId) {
       applyNativeState(initial);
+    } else {
+      const last = loadLastPlayed();
+      if (last) {
+        setCurrentProgram(last.program);
+        setCurrentTime(last.position);
+        setDuration(last.program.duration > 0 ? last.program.duration : 0);
+      }
     }
 
     const handleSyncOnResume = () => {
       if (document.visibilityState === "visible") {
         const snapshot = nativeMedia.getState();
-        if (snapshot) {
+        if (snapshot && snapshot.hasTrack && snapshot.programId) {
           applyNativeState(snapshot);
         }
       }
@@ -233,31 +328,36 @@ export function App() {
 
   const startPlayingProgram = useCallback(
     async (program: ProgramItem, forceReload = false) => {
+      const resumeSec = computeResumeSeconds(program);
+
       // Android native foreground playback service path (syncs Status Bar & Lock Screen!)
       if (useNativeAndroid) {
-        if (
-          !forceReload &&
+        const isSameTrack =
           currentProgram &&
           currentProgram.id === program.id &&
-          currentProgram.channelId === program.channelId &&
-          !audioError
-        ) {
+          currentProgram.channelId === program.channelId;
+
+        if (!forceReload && isSameTrack && !audioError) {
           if (isPlaying) {
             nativeMedia.pause();
-          } else {
-            nativeMedia.play();
+            return;
           }
-          return;
+          // Only call bare `play()` if the live background service still holds this exact track;
+          // otherwise (e.g. after service killed, notification swiped, or app cold restart),
+          // pass the full track + exact resumeSec so playback NEVER resets to 0:00!
+          const nativeState = nativeMedia.getState();
+          if (
+            nativeState?.serviceRunning &&
+            nativeState.hasTrack &&
+            nativeState.programId === program.id &&
+            !nativeState.error
+          ) {
+            nativeMedia.play();
+            return;
+          }
         }
 
-        const saved = loadProgressMap()[`${program.channelId}:${program.id}`];
-        const resumeSec =
-          saved &&
-          saved.position >= 5 &&
-          saved.position < (saved.duration || Infinity) - 8
-            ? saved.position
-            : 0;
-        lastSavedSecRef.current = 0;
+        lastSavedSecRef.current = resumeSec;
 
         setCurrentProgram(program);
         setResolvingProgramId(program.id);
@@ -266,6 +366,12 @@ export function App() {
         setCurrentTime(resumeSec);
         setBufferedTime(0);
         setDuration(program.duration > 0 ? program.duration : 0);
+
+        saveLastPlayed(
+          program,
+          channelRef.current?.title ?? "QTFM NoAD",
+          resumeSec
+        );
 
         // Ensure native queue & proxy URL are synced before starting playback
         if (programsRef.current.length > 0) {
@@ -320,18 +426,17 @@ export function App() {
       setResolvingProgramId(program.id);
       setAudioError(null);
       setIsBuffering(false);
-      setCurrentTime(0);
+      setCurrentTime(resumeSec);
       setBufferedTime(0);
       setDuration(program.duration > 0 ? program.duration : 0);
 
-      const saved = loadProgressMap()[`${program.channelId}:${program.id}`];
-      pendingResumeTimeRef.current =
-        saved &&
-        saved.position >= 5 &&
-        saved.position < (saved.duration || Infinity) - 8
-          ? saved.position
-          : 0;
-      lastSavedSecRef.current = 0;
+      pendingResumeTimeRef.current = resumeSec;
+      lastSavedSecRef.current = resumeSec;
+      saveLastPlayed(
+        program,
+        channelRef.current?.title ?? "QTFM NoAD",
+        resumeSec
+      );
 
       audio.pause();
 
@@ -362,7 +467,16 @@ export function App() {
         }
       }
     },
-    [audioError, currentProgram, isPlaying, muted, playbackRate, useNativeAndroid, volume]
+    [
+      audioError,
+      computeResumeSeconds,
+      currentProgram,
+      isPlaying,
+      muted,
+      playbackRate,
+      useNativeAndroid,
+      volume,
+    ]
   );
 
   const loadChannel = useCallback(
@@ -521,12 +635,21 @@ export function App() {
       return;
     }
     if (useNativeAndroid) {
-      if (audioError) {
-        void startPlayingProgram(currentProgram, true);
-      } else if (isPlaying) {
+      if (isPlaying) {
         nativeMedia.pause();
-      } else {
+        return;
+      }
+      const nativeState = nativeMedia.getState();
+      if (
+        !audioError &&
+        nativeState?.serviceRunning &&
+        nativeState.hasTrack &&
+        nativeState.programId === currentProgram.id &&
+        !nativeState.error
+      ) {
         nativeMedia.play();
+      } else {
+        void startPlayingProgram(currentProgram, true);
       }
       return;
     }
@@ -542,15 +665,35 @@ export function App() {
     } else {
       audio.pause();
     }
-  }, [audioError, currentProgram, isPlaying, programs, startPlayingProgram, useNativeAndroid]);
+  }, [
+    audioError,
+    currentProgram,
+    isPlaying,
+    programs,
+    startPlayingProgram,
+    useNativeAndroid,
+  ]);
 
   const handleSeek = useCallback(
     (targetSeconds: number) => {
       if (!Number.isFinite(targetSeconds)) return;
+      const curProg = currentProgramRef.current;
       if (useNativeAndroid) {
         const maxDur = duration > 0 ? duration : targetSeconds;
         const clamped = Math.min(maxDur, Math.max(0, targetSeconds));
         setCurrentTime(clamped);
+        lastSavedSecRef.current = clamped;
+        if (curProg) {
+          setProgressMap(
+            saveEpisodeProgress(
+              curProg.channelId,
+              curProg.id,
+              clamped,
+              maxDur > 0 ? maxDur : curProg.duration
+            )
+          );
+          saveLastPlayed(curProg, channelRef.current?.title ?? "", clamped);
+        }
         nativeMedia.seekTo(clamped);
         return;
       }
@@ -563,6 +706,18 @@ export function App() {
       const clamped = Math.min(maxDur, Math.max(0, targetSeconds));
       audio.currentTime = clamped;
       setCurrentTime(clamped);
+      lastSavedSecRef.current = clamped;
+      if (curProg) {
+        setProgressMap(
+          saveEpisodeProgress(
+            curProg.channelId,
+            curProg.id,
+            clamped,
+            maxDur > 0 ? maxDur : curProg.duration
+          )
+        );
+        saveLastPlayed(curProg, channelRef.current?.title ?? "", clamped);
+      }
     },
     [duration, useNativeAndroid]
   );
@@ -582,7 +737,11 @@ export function App() {
 
   // Desktop OS Media Session (Windows SMTC / lock screen controls)
   useEffect(() => {
-    if (useNativeAndroid || typeof navigator === "undefined" || !("mediaSession" in navigator)) {
+    if (
+      useNativeAndroid ||
+      typeof navigator === "undefined" ||
+      !("mediaSession" in navigator)
+    ) {
       return;
     }
     const ms = navigator.mediaSession;
@@ -590,9 +749,12 @@ export function App() {
       const cover = currentProgram.cover || channel?.cover || "";
       ms.metadata = new MediaMetadata({
         title: currentProgram.title,
-        artist: channel?.podcasters?.join(" · ") || channel?.title || "QTFM NoAD",
+        artist:
+          channel?.podcasters?.join(" · ") || channel?.title || "QTFM NoAD",
         album: channel?.title || "蜻蜓FM",
-        artwork: cover ? [{ src: cover, sizes: "400x400", type: "image/jpeg" }] : [],
+        artwork: cover
+          ? [{ src: cover, sizes: "400x400", type: "image/jpeg" }]
+          : [],
       });
     } else {
       ms.metadata = null;
@@ -605,11 +767,18 @@ export function App() {
   }, [channel, currentProgram, isPlaying, useNativeAndroid]);
 
   useEffect(() => {
-    if (useNativeAndroid || typeof navigator === "undefined" || !("mediaSession" in navigator)) {
+    if (
+      useNativeAndroid ||
+      typeof navigator === "undefined" ||
+      !("mediaSession" in navigator)
+    ) {
       return;
     }
     const ms = navigator.mediaSession;
-    const safeSet = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+    const safeSet = (
+      action: MediaSessionAction,
+      handler: MediaSessionActionHandler | null
+    ) => {
       try {
         ms.setActionHandler(action, handler);
       } catch {
@@ -627,7 +796,16 @@ export function App() {
         handleSeek(details.seekTime);
       }
     });
-  }, [canNext, canPrev, handleNext, handlePrev, handleSeek, handleSkipRelative, handleTogglePlay, useNativeAndroid]);
+  }, [
+    canNext,
+    canPrev,
+    handleNext,
+    handlePrev,
+    handleSeek,
+    handleSkipRelative,
+    handleTogglePlay,
+    useNativeAndroid,
+  ]);
 
   // Desktop Audio DOM event handlers
   const handleLoadedMetadata = () => {
@@ -669,6 +847,7 @@ export function App() {
         totalDur
       );
       setProgressMap(updated);
+      saveLastPlayed(currentProgram, channelRef.current?.title ?? "", t);
     }
   };
 
@@ -687,6 +866,7 @@ export function App() {
           totalDur
         )
       );
+      saveLastPlayed(currentProgram, channelRef.current?.title ?? "", 0);
     }
 
     if (playMode === "loop-one" && audio) {
@@ -774,6 +954,7 @@ export function App() {
     <div className="app-shell">
       <ChannelBar
         urlInput={urlInput}
+        activeChannelId={channel?.id ?? null}
         onUrlInputChange={setUrlInput}
         onSubmitUrl={(url) => void loadChannel(url, order)}
         onRefresh={() => void loadChannel(activeSourceUrl, order)}
@@ -878,6 +1059,11 @@ export function App() {
                   audio.currentTime,
                   totalDur
                 )
+              );
+              saveLastPlayed(
+                currentProgram,
+                channelRef.current?.title ?? "",
+                audio.currentTime
               );
             }
           }}

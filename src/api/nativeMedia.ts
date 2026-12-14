@@ -1,6 +1,7 @@
 import type { PlayMode, ProgramItem } from "../types";
 
 export interface NativeMediaState {
+  serviceRunning?: boolean;
   hasTrack: boolean;
   programId?: string | null;
   channelId?: string | null;

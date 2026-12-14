@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_CHANNELS,
   DEFAULT_CHANNEL_URL,
   extractErrorMessage,
   formatDuration,
@@ -7,8 +8,10 @@ import {
 } from "./format";
 
 describe("format utilities", () => {
-  it("exposes expected default channel URL", () => {
+  it("exposes expected default channel URLs including 418553 and 509883", () => {
     expect(DEFAULT_CHANNEL_URL).toBe("https://www.qtfm.cn/channels/418553");
+    expect(DEFAULT_CHANNELS.map((c) => c.id)).toEqual(["418553", "509883"]);
+    expect(DEFAULT_CHANNELS[1].url).toBe("https://www.qtfm.cn/channels/509883");
   });
 
   it("formats durations cleanly for seconds, minutes, and hours", () => {

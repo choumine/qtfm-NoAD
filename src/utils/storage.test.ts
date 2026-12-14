@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  loadLastPlayed,
   loadPrefs,
   loadProgressMap,
   loadRecentChannels,
   removeRecentChannel,
   saveEpisodeProgress,
+  saveLastPlayed,
   savePrefs,
   saveRecentChannel,
 } from "./storage";
@@ -99,5 +101,26 @@ describe("storage helpers", () => {
 
     saveEpisodeProgress("418553", "999", 1798, 1800);
     expect(loadProgressMap()["418553:999"]).toBeUndefined();
+  });
+
+  it("persists and restores last played program and resume position", () => {
+    saveLastPlayed(
+      {
+        id: "35709775",
+        channelId: "418553",
+        title: "察话会544",
+        duration: 4382,
+        updateTime: "2026-12-01 18:00:04",
+        cover: "",
+        isFree: true,
+      },
+      "察话会",
+      642.8
+    );
+
+    const restored = loadLastPlayed();
+    expect(restored?.program.id).toBe("35709775");
+    expect(restored?.channelTitle).toBe("察话会");
+    expect(restored?.position).toBe(642);
   });
 });

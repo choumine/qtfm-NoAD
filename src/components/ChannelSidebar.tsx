@@ -58,7 +58,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
         </div>
         <h2 className="channel-title">等待加载频道</h2>
         <p className="channel-desc">
-          在顶部输入蜻蜓FM 频道链接（默认已填入 418553）并点击「获取列表」即可开始收听。
+          可在顶部一键切换默认频道（418553 察话会 / 509883 圈里圈外），或输入任意蜻蜓FM 频道链接点击「获取列表」开始收听。
         </p>
       </aside>
     );

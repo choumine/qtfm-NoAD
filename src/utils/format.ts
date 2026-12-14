@@ -1,4 +1,23 @@
+export interface PresetChannel {
+  id: string;
+  title: string;
+  url: string;
+}
+
 export const DEFAULT_CHANNEL_URL = "https://www.qtfm.cn/channels/418553";
+
+export const DEFAULT_CHANNELS: PresetChannel[] = [
+  {
+    id: "418553",
+    title: "察话会",
+    url: "https://www.qtfm.cn/channels/418553",
+  },
+  {
+    id: "509883",
+    title: "圈里圈外",
+    url: "https://www.qtfm.cn/channels/509883",
+  },
+];
 
 export function formatDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) {

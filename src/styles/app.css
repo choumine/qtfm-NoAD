@@ -30,6 +30,7 @@
 *::before,
 *::after {
   box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
 }
 
 html,
@@ -61,6 +62,14 @@ button {
   border: none;
   background: none;
   cursor: pointer;
+  outline: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 2px;
 }
 
 button:disabled {
@@ -105,12 +114,57 @@ button:disabled {
 .channel-bar {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
   padding: 0 20px;
   background: rgba(21, 24, 33, 0.88);
   border-bottom: 1px solid var(--border-subtle);
   backdrop-filter: blur(12px);
   z-index: 20;
+}
+
+.bar-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.preset-channels {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.preset-pill {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+
+.preset-pill:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.preset-pill.active {
+  background: var(--accent-dim);
+  border-color: var(--accent-border);
+  color: var(--accent-light);
+  font-weight: 600;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .preset-pill:hover:not(:disabled):not(.active) {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
 }
 
 .brand-block {
@@ -254,11 +308,18 @@ button:disabled {
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
-.btn-icon:hover:not(:disabled),
 .btn-icon.active {
   background: var(--surface-hover);
   color: var(--text-primary);
   border-color: var(--border-strong);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn-icon:hover:not(:disabled) {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
 }
 
 /* Recent Channels Popover */
@@ -279,11 +340,56 @@ button:disabled {
   z-index: 40;
 }
 
+.recent-section-label {
+  padding: 10px 14px 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.recent-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 14px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.recent-preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.recent-preset-chip small {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.recent-preset-chip.active {
+  background: var(--accent-dim);
+  border-color: var(--accent-border);
+  color: var(--accent-light);
+}
+
+.recent-preset-chip.active small {
+  color: var(--accent-light);
+  opacity: 0.85;
+}
+
 .recent-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 11px 14px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--border-subtle);
   font-size: 12px;
   font-weight: 600;
@@ -666,9 +772,11 @@ button:disabled {
   transition: background 0.15s ease, color 0.15s ease;
 }
 
-.btn-sort:hover:not(:disabled) {
-  background: var(--surface-hover);
-  color: var(--text-primary);
+@media (hover: hover) and (pointer: fine) {
+  .btn-sort:hover:not(:disabled) {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+  }
 }
 
 .playlist-body {
@@ -700,8 +808,14 @@ button:disabled {
   transition: background 0.14s ease, border-color 0.14s ease;
 }
 
-.episode-row:hover {
-  background: rgba(255, 255, 255, 0.045);
+@media (hover: hover) and (pointer: fine) {
+  .episode-row:hover {
+    background: rgba(255, 255, 255, 0.045);
+  }
+}
+
+.episode-row:active {
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .episode-row.active {
@@ -725,15 +839,24 @@ button:disabled {
   color: var(--accent-light);
 }
 
-.episode-row:hover .index-num,
 .episode-row.active .index-num {
   display: none;
 }
 
-.episode-row:hover .index-play-icon,
 .episode-row.active .index-play-icon {
   display: grid;
   place-items: center;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .episode-row:hover .index-num {
+    display: none;
+  }
+
+  .episode-row:hover .index-play-icon {
+    display: grid;
+    place-items: center;
+  }
 }
 
 .episode-main {
@@ -1097,12 +1220,19 @@ button:disabled {
   align-items: center;
   justify-content: center;
   position: relative;
-  transition: color 0.14s ease, background 0.14s ease;
+  transition: color 0.14s ease, background 0.14s ease, transform 0.1s ease;
 }
 
-.transport-btn:hover:not(:disabled) {
+.transport-btn:active:not(:disabled) {
   color: var(--text-primary);
-  background: rgba(255, 255, 255, 0.08);
+  transform: scale(0.9);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .transport-btn:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.08);
+  }
 }
 
 .skip-btn {
@@ -1128,13 +1258,16 @@ button:disabled {
   transition: transform 0.12s ease, filter 0.15s ease;
 }
 
-.play-main-btn:hover:not(:disabled) {
-  filter: brightness(1.08);
-  transform: scale(1.04);
+@media (hover: hover) and (pointer: fine) {
+  .play-main-btn:hover:not(:disabled) {
+    filter: brightness(1.08);
+    transform: scale(1.04);
+  }
 }
 
 .play-main-btn:active:not(:disabled) {
-  transform: scale(0.96);
+  transform: scale(0.93);
+  filter: brightness(0.96);
 }
 
 .play-icon-offset {
@@ -1240,12 +1373,18 @@ button:disabled {
   color: var(--text-secondary);
   display: grid;
   place-items: center;
-  transition: color 0.15s ease, background 0.15s ease;
+  transition: color 0.15s ease, background 0.15s ease, transform 0.1s ease;
 }
 
-.dock-tool-btn:hover {
-  color: var(--text-primary);
-  background: rgba(255, 255, 255, 0.08);
+.dock-tool-btn:active {
+  transform: scale(0.92);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .dock-tool-btn:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.08);
+  }
 }
 
 .dock-tool-btn.accent {
@@ -1414,6 +1553,12 @@ button:disabled {
     padding: 6px 12px 8px;
   }
 
+  .bar-brand-row {
+    width: 100%;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
   .brand-block {
     gap: 8px;
   }
@@ -1422,6 +1567,16 @@ button:disabled {
     width: 28px;
     height: 28px;
     border-radius: 8px;
+  }
+
+  .preset-channels {
+    gap: 6px;
+  }
+
+  .preset-pill {
+    height: 26px;
+    padding: 0 10px;
+    font-size: 11.5px;
   }
 
   .url-form {

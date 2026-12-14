@@ -11,6 +11,11 @@ use url::Url;
 type HmacMd5 = Hmac<Md5>;
 
 pub const DEFAULT_CHANNEL_URL: &str = "https://www.qtfm.cn/channels/418553";
+#[allow(dead_code)]
+pub const DEFAULT_CHANNEL_URLS: &[&str] = &[
+    "https://www.qtfm.cn/channels/418553",
+    "https://www.qtfm.cn/channels/509883",
+];
 pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const API_HOSTS: &[(&str, &str)] = &[
